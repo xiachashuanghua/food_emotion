@@ -1,206 +1,224 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+"""Joint valence/arousal regression from two pooled image embeddings.
+
+Use My_model(pretrained=True) for generic timm initialization. A matching MAE
+encoder checkpoint can be supplied through mae_checkpoint. For a saved full
+training run, construct My_model() and strictly load its model_state.
+Outputs have shape (batch, 2), ordered as valence, arousal.
+"""
+
+
+from __future__ import annotations
+
+from typing import Optional
 
 import timm
+import torch
+from torch import nn
+
+
+def _flatten_features(x: torch.Tensor | tuple | list) -> torch.Tensor:
+    if isinstance(x, (tuple, list)):
+        x = x[-1]
+    if x.ndim == 4:
+        return x.mean(dim=(2, 3))
+    if x.ndim == 3:
+        return x[:, 0]
+    return x
+
+
+class RegressionHead(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int = 2, hidden_dim: int = 512, dropout: float = 0.1):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, out_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
 
 
 class SimpleExpert(nn.Module):
-    """一个轻量专家：可用于局部/全局分支"""
-    def __init__(self, dim, hidden_dim):
+    def __init__(self, dim: int, hidden_dim: int):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim, dim)
+            nn.Linear(hidden_dim, dim),
         )
         self.layernorm = nn.LayerNorm(dim)
 
-    def forward(self, x):
-        return self.layernorm(x + self.net(x))  # residual inside expert
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.layernorm(x + self.net(x))
 
 
 class CrossAttentionBlock(nn.Module):
-    """双向交叉注意力：A->B 和 B->A"""
-    def __init__(self, dim, num_heads, dropout=0.1):
+    def __init__(self, dim: int, num_heads: int, dropout: float = 0.1):
         super().__init__()
-        self.attn_AB = nn.MultiheadAttention(embed_dim=dim, num_heads=num_heads,
-                                             dropout=dropout, batch_first=True)
-        self.attn_BA = nn.MultiheadAttention(embed_dim=dim, num_heads=num_heads,
-                                             dropout=dropout, batch_first=True)
-        self.normA = nn.LayerNorm(dim)
-        self.normB = nn.LayerNorm(dim)
+        self.attn_ab = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.attn_ba = nn.MultiheadAttention(dim, num_heads, dropout=dropout, batch_first=True)
+        self.norm_a = nn.LayerNorm(dim)
+        self.norm_b = nn.LayerNorm(dim)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, A, B):
-        # A, B: (B, D)
-        A_seq = A.unsqueeze(1)  # (B,1,D)
-        B_seq = B.unsqueeze(1)
-        # A queries B
-        attn_AB_out, _ = self.attn_AB(A_seq, B_seq, B_seq)
-        # B queries A
-        attn_BA_out, _ = self.attn_BA(B_seq, A_seq, A_seq)
-        attn_AB_out = attn_AB_out.squeeze(1)  # (B,D)
-        attn_BA_out = attn_BA_out.squeeze(1)
-        A_updated = self.normA(A + self.dropout(attn_AB_out))
-        B_updated = self.normB(B + self.dropout(attn_BA_out))
-        return A_updated, B_updated
+    def forward(self, a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        a_seq = a.unsqueeze(1)
+        b_seq = b.unsqueeze(1)
+        attn_ab, _ = self.attn_ab(a_seq, b_seq, b_seq)
+        attn_ba, _ = self.attn_ba(b_seq, a_seq, a_seq)
+        a = self.norm_a(a + self.dropout(attn_ab.squeeze(1)))
+        b = self.norm_b(b + self.dropout(attn_ba.squeeze(1)))
+        return a, b
 
 
 class GatedResidualFusion(nn.Module):
-    """跨层门控残差融合：融合以前的和当前的表示"""
-    def __init__(self, dim):
+    def __init__(self, dim: int):
         super().__init__()
         self.gate = nn.Sequential(
             nn.Linear(dim * 2, dim),
             nn.GELU(),
             nn.Linear(dim, dim),
-            nn.Sigmoid()
+            nn.Sigmoid(),
         )
         self.norm = nn.LayerNorm(dim)
 
-    def forward(self, prev, current):
-        # prev, current: (B, D)
-        gate_weight = self.gate(torch.cat([prev, current], dim=1))  # (B, D)
-        fused = gate_weight * current + (1 - gate_weight) * prev
-        return self.norm(fused)
+    def forward(self, prev: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
+        gate = self.gate(torch.cat([prev, current], dim=1))
+        return self.norm(gate * current + (1.0 - gate) * prev)
 
 
 class EnhancedFusionModule(nn.Module):
-    """
-    改进版融合模块：融合 MAE 和 CLIP 向量特征（(B, dim)），输出适用于分类头的表示。
-    关键组件：
-      * Independent projection + expert branches (local/global)
-      * 通道级 gate（细粒度通道重标定）
-      * 双向交叉注意力互引导
-      * 混合专家 (Mixture-of-Experts) 每个模态两个专家
-      * 跨层门控残差融合
-    输出是 (B, out_dim)，可接 MLP 分类头。
-    """
-    def __init__(self,
-                 mae_feature_dim,
-                 clip_feature_dim,
-                 fused_dim,
-                 out_dim=None,
-                 expert_hidden=128,
-                 num_cross_attn_heads=4,
-                 num_interaction_blocks=2,
-                 dropout=0.1):
+    def __init__(
+        self,
+        mae_feature_dim: int,
+        clip_feature_dim: int,
+        fused_dim: int,
+        out_dim: Optional[int] = None,
+        expert_hidden: int = 128,
+        num_cross_attn_heads: int = 4,
+        num_interaction_blocks: int = 2,
+        dropout: float = 0.1,
+    ):
         super().__init__()
         self.fused_dim = fused_dim
         self.out_dim = out_dim or fused_dim
-
-        # 1. 独立投影
         self.mae_proj = nn.Sequential(
             nn.Linear(mae_feature_dim, fused_dim),
             nn.GELU(),
             nn.LayerNorm(fused_dim),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
         self.clip_proj = nn.Sequential(
             nn.Linear(clip_feature_dim, fused_dim),
             nn.GELU(),
             nn.LayerNorm(fused_dim),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
-
-        # 2. 模态内部的混合专家（local/global 两个专家）
-        # MAE 专家
         self.mae_expert_local = SimpleExpert(fused_dim, expert_hidden)
         self.mae_expert_global = SimpleExpert(fused_dim, expert_hidden)
-        # CLIP 专家
         self.clip_expert_local = SimpleExpert(fused_dim, expert_hidden)
         self.clip_expert_global = SimpleExpert(fused_dim, expert_hidden)
-
-        # 3. 通道级门控：基于拼接的所有专家输出生成细粒度 gate
         self.channel_gate = nn.Sequential(
-            nn.Linear(fused_dim * 4, fused_dim * 2),  # (mae_loc, mae_glob, clip_loc, clip_glob)
+            nn.Linear(fused_dim * 4, fused_dim * 2),
             nn.GELU(),
             nn.Linear(fused_dim * 2, fused_dim * 2),
-            nn.Sigmoid()
-        )  # 输出两个通道级 gate 各自 size fused_dim
-
-        # 4. 多轮交叉注意力交互 + 跨层残差门控
-        self.cross_attention_blocks = nn.ModuleList([
-            CrossAttentionBlock(fused_dim, num_cross_attn_heads, dropout=dropout)
-            for _ in range(num_interaction_blocks)
-        ])
-        self.cross_layer_fusions = nn.ModuleList([
-            GatedResidualFusion(fused_dim) for _ in range(num_interaction_blocks)
-        ])
-
-        # 5. 最终融合变换
+            nn.Sigmoid(),
+        )
+        self.cross_attention_blocks = nn.ModuleList(
+            [CrossAttentionBlock(fused_dim, num_cross_attn_heads, dropout) for _ in range(num_interaction_blocks)]
+        )
+        self.cross_layer_fusions = nn.ModuleList(
+            [GatedResidualFusion(fused_dim) for _ in range(num_interaction_blocks)]
+        )
         self.final_mlp = nn.Sequential(
             nn.Linear(fused_dim * 2, fused_dim),
             nn.GELU(),
             nn.LayerNorm(fused_dim),
-            nn.Dropout(dropout)
+            nn.Dropout(dropout),
         )
         self.output_proj = nn.Linear(fused_dim, self.out_dim)
 
-    def forward(self, feature_mae, feature_clip):
-        """
-        输入:
-            feature_mae: (B, mae_feature_dim)
-            feature_clip: (B, clip_feature_dim)
-        输出:
-            fused_output: (B, out_dim)
-        """
-        # 1. 投影
-        mae = self.mae_proj(feature_mae)    # (B, D)
-        clip = self.clip_proj(feature_clip)  # (B, D)
-
-        # 保存上一层用于跨层残差融合
+    def forward(self, feature_mae: torch.Tensor, feature_clip: torch.Tensor) -> torch.Tensor:
+        mae = self.mae_proj(feature_mae)
+        clip = self.clip_proj(feature_clip)
         prev_mae, prev_clip = mae, clip
 
-        # 2. 多轮交叉注意力 + 跨层门控融合
-        for i, attn_block in enumerate(self.cross_attention_blocks):
-            mae_attn, clip_attn = attn_block(prev_mae, prev_clip)  # 双向交叉注意力
-            # 跨层残差门控融合：上一轮和本轮融合
-            fused_mae = self.cross_layer_fusions[i](prev_mae, mae_attn)
-            fused_clip = self.cross_layer_fusions[i](prev_clip, clip_attn)
-            prev_mae, prev_clip = fused_mae, fused_clip  # 迭代更新
+        for attn_block, residual_fusion in zip(self.cross_attention_blocks, self.cross_layer_fusions):
+            mae_attn, clip_attn = attn_block(prev_mae, prev_clip)
+            prev_mae = residual_fusion(prev_mae, mae_attn)
+            prev_clip = residual_fusion(prev_clip, clip_attn)
 
-        # 3. 混合专家（local + global）在最终交互后的模态上
         mae_local = self.mae_expert_local(prev_mae)
         mae_global = self.mae_expert_global(prev_mae)
         clip_local = self.clip_expert_local(prev_clip)
         clip_global = self.clip_expert_global(prev_clip)
 
-        # 4. 通道级门控融合：对四个专家输出先拼接，再生成对 MAE/CLIP 的 gate
-        expert_cat = torch.cat([mae_local, mae_global, clip_local, clip_global], dim=1)  # (B, 4D)
-        gate_vec = self.channel_gate(expert_cat)  # (B, 2D) after sigmoid in gate
-        gate_mae = gate_vec[:, :self.fused_dim]   # (B, D)
-        gate_clip = gate_vec[:, self.fused_dim:]  # (B, D)
+        gate = self.channel_gate(torch.cat([mae_local, mae_global, clip_local, clip_global], dim=1))
+        gate_mae = gate[:, : self.fused_dim]
+        gate_clip = gate[:, self.fused_dim :]
+        mae_combined = gate_mae * (mae_local + mae_global)
+        clip_combined = gate_clip * (clip_local + clip_global)
+        fused = self.final_mlp(torch.cat([mae_combined, clip_combined], dim=1))
+        return self.output_proj(fused)
 
-        # 聚合模态（加权 sum of their experts）
-        mae_combined = gate_mae * (mae_local + mae_global)  # (B, D)
-        clip_combined = gate_clip * (clip_local + clip_global)  # (B, D)
 
-        # 5. 拼接 + 最终融合 MLP
-        fused = torch.cat([mae_combined, clip_combined], dim=1)  # (B, 2D)
-        fused = self.final_mlp(fused)  # (B, D)
-        fused_output = self.output_proj(fused)  # (B, out_dim)
+class SPMoEFAC(nn.Module):
+    def __init__(
+        self,
+        out_dim: int = 2,
+        pretrained: bool = False,
+        mae_model: str = "vit_base_patch16_224.mae",
+        clip_model: str = "vit_base_patch16_clip_224.openai",
+        mae_checkpoint: Optional[str] = None,
+        clip_checkpoint: Optional[str] = None,
+        fused_dim: int = 1536,
+        fusion_out_dim: int = 512,
+        head_hidden_dim: int = 512,
+        dropout: float = 0.1,
+        freeze_backbones: bool = True,
+        num_cross_attn_heads: int = 4,
+        num_interaction_blocks: int = 2,
+    ):
+        super().__init__()
+        self.mae = timm.create_model(
+            mae_model, pretrained=pretrained, num_classes=0, checkpoint_path=mae_checkpoint or ""
+        )
+        self.clip = timm.create_model(
+            clip_model, pretrained=pretrained, num_classes=0, checkpoint_path=clip_checkpoint or ""
+        )
+        mae_dim = getattr(self.mae, "num_features", None)
+        clip_dim = getattr(self.clip, "num_features", None)
+        if mae_dim is None or clip_dim is None:
+            raise ValueError("Cannot infer MAE/CLIP feature dimensions from timm backbones.")
+        self.fusion = EnhancedFusionModule(
+            mae_feature_dim=mae_dim,
+            clip_feature_dim=clip_dim,
+            fused_dim=fused_dim,
+            out_dim=fusion_out_dim,
+            dropout=dropout,
+            num_cross_attn_heads=num_cross_attn_heads,
+            num_interaction_blocks=num_interaction_blocks,
+        )
+        self.head = RegressionHead(fusion_out_dim, out_dim, head_hidden_dim, dropout)
+        if freeze_backbones:
+            for backbone in (self.mae, self.clip):
+                for param in backbone.parameters():
+                    param.requires_grad = False
 
-        return fused_output  # 可直接接 MLP 分类头
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mae_feat = _flatten_features(self.mae(x))
+        clip_feat = _flatten_features(self.clip(x))
+        return self.head(self.fusion(mae_feat, clip_feat))
 
-class My_model(nn.Module):
-    def __init__(self):
-        super(My_model, self).__init__()
-        self.mae=timm.create_model("hf_hub:timm/vit_base_patch16_224.mae", pretrained=False)
-        self.clip=timm.create_model("hf_hub:timm/vit_base_patch16_clip_224.openai", pretrained=False)
-        self.cagr_block = EnhancedFusionModule(mae_feature_dim=768,
-                 clip_feature_dim=512,
-                 fused_dim=768*2,
-                 out_dim=512,)
-        self.final_mlp = nn.Linear(512, 1)
-    def forward(self,input_tensor):
-        mae_output = self.mae(input_tensor)
-        clip_output = self.clip(input_tensor)
-        out_pred = self.cagr_block(mae_output, clip_output)
-        out_pred = self.final_mlp(out_pred)
-        return out_pred
-input_tensor = torch.randn(1, 3, 224, 224)
-model = My_model()
-out_pred = model(input_tensor)
-from monai.networks.nets import UNETR
+
+# Preserve the original public constructor name.
+My_model = SPMoEFAC
+
+
+if __name__ == "__main__":
+    model = My_model(pretrained=False).eval()
+    with torch.inference_mode():
+        prediction = model(torch.zeros(1, 3, 224, 224))
+    assert prediction.shape == (1, 2) and torch.isfinite(prediction).all()
